@@ -50,6 +50,7 @@ import uniffi.filen_mobile_native_cache.SearchQueryArgs
 import uniffi.filen_mobile_native_cache.SearchQueryResponseEntry
 import uniffi.filen_mobile_native_cache.SearchUpdateCallback
 import uniffi.filen_mobile_native_cache.ThumbnailResult
+import uniffi.filen_mobile_native_cache.setNetworkOnline
 import java.nio.file.Files
 import java.nio.file.Paths
 import kotlin.uuid.ExperimentalUuidApi
@@ -275,6 +276,10 @@ class FilenDocumentsProvider : DocumentsProvider() {
 	// `onBlockedStatusChanged` names the condition directly, so honour it rather than inferring it
 	// from the resulting errors. Observed on a Pixel 9 with Data Saver on: blocked=true arrives
 	// within a second of the provider going background.
+	//
+	// The same state goes to the SDK, so in-flight transfers wait out an outage instead of spending
+	// their retries on it. A default network switch can report the new network available before the
+	// old one lost, so only losing the current default network counts as offline.
 	private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
 	private fun watchNetworkAvailability() {
@@ -289,25 +294,55 @@ class FilenDocumentsProvider : DocumentsProvider() {
 
 		val callback =
 			object : ConnectivityManager.NetworkCallback() {
+				// Callbacks arrive one at a time on the ConnectivityManager thread; no lock needed.
+				private var current: Network? = null
+
 				override fun onAvailable(network: Network) {
-					setLiveUpdates(true, "network available")
+					current = network
+					setOnline(true, "network available")
 				}
 
 				override fun onLost(network: Network) {
-					setLiveUpdates(false, "network lost")
+					if (network != current) {
+						return
+					}
+
+					current = null
+					setOnline(false, "network lost")
 				}
 
 				override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
-					setLiveUpdates(!blocked, if (blocked) "uid blocked" else "uid unblocked")
+					if (network != current) {
+						return
+					}
+
+					setOnline(!blocked, if (blocked) "uid blocked" else "uid unblocked")
 				}
 			}
 
 		networkCallback = callback
 
+		// No default network means no callback at all, so start offline: onAvailable flips it right
+		// away when there is one.
+		reportNetworkOnline(false)
+
 		// Best-effort: if registration fails the socket still works, it just keeps its old
-		// retry-until-allowed behaviour.
+		// retry-until-allowed behaviour, and the SDK is left online with nothing to correct it.
 		runCatching { cm.registerDefaultNetworkCallback(callback) }
-			.onFailure { Log.w(TAG, "Could not register network callback", it) }
+			.onFailure {
+				Log.w(TAG, "Could not register network callback", it)
+				reportNetworkOnline(true)
+			}
+	}
+
+	private fun setOnline(online: Boolean, reason: String) {
+		reportNetworkOnline(online)
+		setLiveUpdates(online, reason)
+	}
+
+	private fun reportNetworkOnline(online: Boolean) {
+		runCatching { setNetworkOnline(online) }
+			.onFailure { Log.w(TAG, "Could not report the network state", it) }
 	}
 
 	private fun setLiveUpdates(running: Boolean, reason: String) {
