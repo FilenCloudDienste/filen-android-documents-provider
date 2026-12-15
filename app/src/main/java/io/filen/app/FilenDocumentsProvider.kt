@@ -16,6 +16,7 @@ import android.net.Network
 import android.net.Uri
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.FileObserver
 import android.os.Handler
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
@@ -33,6 +34,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.json.JSONException
+import org.json.JSONObject
 import uniffi.filen_mobile_native_cache.FfiDir
 import uniffi.filen_mobile_native_cache.FfiFile
 import uniffi.filen_mobile_native_cache.FfiNonRootObject
@@ -50,6 +53,7 @@ import uniffi.filen_mobile_native_cache.SearchQueryArgs
 import uniffi.filen_mobile_native_cache.SearchQueryResponseEntry
 import uniffi.filen_mobile_native_cache.SearchUpdateCallback
 import uniffi.filen_mobile_native_cache.ThumbnailResult
+import uniffi.filen_mobile_native_cache.setMaxConcurrentFiles
 import uniffi.filen_mobile_native_cache.setNetworkOnline
 import java.nio.file.Files
 import java.nio.file.Paths
@@ -104,6 +108,96 @@ private const val ROOT_TITLE = "Filen"
 object FilenProviderTls {
 	@JvmStatic
 	external fun nativeInit(context: Context): Boolean
+}
+
+internal const val TRANSFERS_FILE = "transfers.json"
+
+// The app's own default; the native cache has no limit until told one.
+private const val DEFAULT_FILES_AT_ONCE = 3u
+
+// transfers.json is `{"maxConcurrentFiles": n}`, 0 for no limit. Missing or invalid -> the default.
+internal fun parseFilesAtOnce(text: String?): UInt {
+	if (text == null) {
+		return DEFAULT_FILES_AT_ONCE
+	}
+
+	val max =
+		try {
+			JSONObject(text).get("maxConcurrentFiles")
+		} catch (_: JSONException) {
+			return DEFAULT_FILES_AT_ONCE
+		}
+
+	return when (max) {
+		is Int -> if (max >= 0) max.toUInt() else DEFAULT_FILES_AT_ONCE
+		is Long -> if (max in 0L..UInt.MAX_VALUE.toLong()) max.toUInt() else DEFAULT_FILES_AT_ONCE
+		else -> DEFAULT_FILES_AT_ONCE
+	}
+}
+
+// Reloads coalesce: the app's atomic write deletes the file and then moves the new one in.
+internal const val FILES_AT_ONCE_RELOAD_DELAY_MS = 100L
+
+// Applies the app's "files at once" cap from transfers.json in `dir` now and on every rewrite (in
+// place or by rename) or removal, only when it changes. Hold a strong reference: FileObserver's
+// thread keeps only a weak one.
+internal class FilesAtOnceWatcher(
+	dir: File,
+	private val scope: CoroutineScope,
+	private val apply: (UInt) -> Unit
+) : FileObserver(dir, FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO or FileObserver.DELETE) {
+	private val file = File(dir, TRANSFERS_FILE)
+	private var applied: UInt? = null
+	private var pending: Job? = null
+	private var stopped = false
+
+	// Watch before the first read so a write in between is not missed; refresh is serialized, so
+	// the last read always wins.
+	fun start() {
+		startWatching()
+		refresh()
+	}
+
+	fun stop() {
+		stopWatching()
+		synchronized(this) {
+			stopped = true
+			pending?.cancel()
+			pending = null
+		}
+	}
+
+	override fun onEvent(event: Int, path: String?) {
+		if (path != TRANSFERS_FILE) {
+			return
+		}
+
+		synchronized(this) {
+			if (stopped) {
+				return
+			}
+
+			pending?.cancel()
+			pending =
+				scope.launch {
+					delay(FILES_AT_ONCE_RELOAD_DELAY_MS)
+					refresh()
+				}
+		}
+	}
+
+	@Synchronized
+	private fun refresh() {
+		if (stopped) {
+			return
+		}
+
+		val max = parseFilesAtOnce(runCatching { file.readText() }.getOrNull())
+		if (max != applied) {
+			applied = max
+			apply(max)
+		}
+	}
 }
 
 class FilenDocumentsProvider : DocumentsProvider() {
@@ -252,6 +346,7 @@ class FilenDocumentsProvider : DocumentsProvider() {
 			Log.e(TAG, "TLS verifier init failed; connections will fail")
 		}
 		this.state = initializeClient(context!!.filesDir.absolutePath)
+		watchFilesAtOnce()
 		val manager: Any? = context!!.getSystemService(Context.NOTIFICATION_SERVICE)
 		manager as NotificationManager
 		val channel =
@@ -261,6 +356,17 @@ class FilenDocumentsProvider : DocumentsProvider() {
 		watchNetworkAvailability()
 		return true
 
+	}
+
+	private var filesAtOnceWatcher: FilesAtOnceWatcher? = null
+
+	// The cap is process-wide in the native cache and covers clients it builds later too.
+	private fun watchFilesAtOnce() {
+		filesAtOnceWatcher =
+			FilesAtOnceWatcher(context!!.filesDir, scope) { max ->
+				runCatching { setMaxConcurrentFiles(max) }
+					.onFailure { Log.w(TAG, "Could not set files at once", it) }
+			}.also { it.start() }
 	}
 
 	// Park the live-update socket while Android has this uid off the network, and bring it back
@@ -1232,6 +1338,8 @@ class FilenDocumentsProvider : DocumentsProvider() {
 	}
 
 	override fun shutdown() {
+		filesAtOnceWatcher?.stop()
+		filesAtOnceWatcher = null
 		// uniffi doesn't do this automatically for kotlin
 		state?.close()
 	}
